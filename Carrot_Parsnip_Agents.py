@@ -9,7 +9,7 @@ from collections import Counter
 from itertools import combinations_with_replacement
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import requests
 
@@ -141,8 +141,27 @@ DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "configs" / "default.yam
 # ── Tool Definitions ─────────────────────────────────────────────────────
 
 
+def discussion_state_summary(game: CarrotParsnipGame, player_index: int, phase: str) -> str:
+    """The player's state view during discussion: the engine only knows the
+    vote phase, so its CURRENT PHASE section is replaced with ``phase``."""
+    return re.sub(
+        r"CURRENT PHASE\n(?:  .+\n?)+",
+        f"CURRENT PHASE\n  {phase}\n",
+        game.get_state_summary(player_index),
+    )
+
+
+def action_result(tool_messages: list) -> Optional[str]:
+    """The result of the last tool call that acted (announced or voted), or
+    None if the player only looked at the game state. Looking is neither an
+    action nor a failure."""
+    results = [m.content for m in tool_messages
+               if m.function != "ViewGameStateTool" or m.error is not None]
+    return results[-1] if results else None
+
+
 @tool
-def ViewGameStateTool(game: CarrotParsnipGame, player_index: int):
+def ViewGameStateTool(view: Callable[[], str]):
     async def execute() -> str:
         """
         View the current game state from your perspective. Shows the
@@ -151,7 +170,7 @@ def ViewGameStateTool(game: CarrotParsnipGame, player_index: int):
         Returns:
             str: Your personalized view of the game state.
         """
-        return game.get_state_summary(player_index)
+        return view()
     return execute
 
 
@@ -229,7 +248,7 @@ def make_discussion_tools_for_player(
     announcements: dict,
 ) -> list[Tool]:
     return [
-        ViewGameStateTool(game, player_index),
+        ViewGameStateTool(lambda: discussion_state_summary(game, player_index, announcements["phase"])),
         MakeAnnouncementTool(game, player_index, announcements),
     ]
 
@@ -239,7 +258,7 @@ def make_vote_tools_for_player(
     player_index: int,
 ) -> list[Tool]:
     return [
-        ViewGameStateTool(game, player_index),
+        ViewGameStateTool(lambda: game.get_state_summary(player_index)),
         CastEliminationVoteTool(game, player_index),
     ]
 
@@ -408,6 +427,10 @@ def CarrotParsnipOrchestrator(
         last_speaker = None
         for round_num in range(1, num_rounds_discussion + 1):
             announcements_store["current_context"] = context_label
+            announcements_store["phase"] = (
+                f"Discussion round {round_num}/{num_rounds_discussion},"
+                f" all players are given a chance to discuss the game."
+            )
 
             alive_players = list(range(n))
             random.shuffle(alive_players)
@@ -423,17 +446,8 @@ def CarrotParsnipOrchestrator(
                 player = game.players[player_index]
                 tools = discussion_tools[player_index]
 
-                game_state_text = game.get_state_summary(player_index)
-
-                # Replace the CURRENT PHASE section with a discussion label
-                # so players don't see "Elimination Vote" during discussion.
-                game_state_text = re.sub(
-                    r"CURRENT PHASE\n(?:  .+\n?)+",
-                    f"CURRENT PHASE\n"
-                    f"  Discussion round {round_num}/{num_rounds_discussion},"
-                    f" all players are given a chance to discuss the game.\n",
-                    game_state_text,
-                )
+                game_state_text = discussion_state_summary(
+                    game, player_index, announcements_store["phase"])
 
                 announcements_text = get_recent_announcements(viewer=player_index)
 
@@ -525,7 +539,9 @@ def CarrotParsnipOrchestrator(
                     messages.extend(tool_messages)
 
                     # Check if the tool result indicates success.
-                    last_result = tool_messages[-1].content if tool_messages else ""
+                    last_result = action_result(tool_messages)
+                    if last_result is None:
+                        continue  # only looked at the game state: may now announce or stay silent
                     if (
                         isinstance(last_result, str)
                         and last_result.startswith("Your announcement has been made public")
@@ -625,7 +641,9 @@ def CarrotParsnipOrchestrator(
 
                 messages.extend(tool_messages)
 
-                last_result = tool_messages[-1].content if tool_messages else ""
+                last_result = action_result(tool_messages)
+                if last_result is None:
+                    continue  # only looked at the game state: may now vote
                 if (
                     isinstance(last_result, str)
                     and last_result.startswith("Elimination vote cast")
