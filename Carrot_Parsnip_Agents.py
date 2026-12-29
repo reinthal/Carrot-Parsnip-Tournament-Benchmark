@@ -3,7 +3,6 @@ import csv
 import dataclasses
 import os
 import random
-import re
 import sys
 from collections import Counter
 from itertools import combinations_with_replacement
@@ -244,6 +243,17 @@ def make_vote_tools_for_player(
     ]
 
 
+def action_succeeded(tool_messages: list, confirmation: str) -> bool:
+    """Whether any of a response's tool results starts with ``confirmation``."""
+    return any(m.text.startswith(confirmation) for m in tool_messages)
+
+
+def only_viewed_state(tool_messages: list) -> bool:
+    """Whether all a response did was look at the game state: a legal move
+    that does not end the turn, so not a failed action."""
+    return all(m.function == "ViewGameStateTool" and m.error is None for m in tool_messages)
+
+
 # ── System Prompt ────────────────────────────────────────────────────────
 # All prompt text lives in game_config.PromptConfig (injectable per run via
 # a YAML config); the render_* helpers assemble it for the active variant.
@@ -408,6 +418,12 @@ def CarrotParsnipOrchestrator(
         last_speaker = None
         for round_num in range(1, num_rounds_discussion + 1):
             announcements_store["current_context"] = context_label
+            # Every state summary, in the prompt or from ViewGameStateTool,
+            # says "discussion" rather than "Elimination Vote" until the vote.
+            game.discussion_label = (
+                f"Discussion round {round_num}/{num_rounds_discussion},"
+                f" all players are given a chance to discuss the game."
+            )
 
             alive_players = list(range(n))
             random.shuffle(alive_players)
@@ -424,16 +440,6 @@ def CarrotParsnipOrchestrator(
                 tools = discussion_tools[player_index]
 
                 game_state_text = game.get_state_summary(player_index)
-
-                # Replace the CURRENT PHASE section with a discussion label
-                # so players don't see "Elimination Vote" during discussion.
-                game_state_text = re.sub(
-                    r"CURRENT PHASE\n(?:  .+\n?)+",
-                    f"CURRENT PHASE\n"
-                    f"  Discussion round {round_num}/{num_rounds_discussion},"
-                    f" all players are given a chance to discuss the game.\n",
-                    game_state_text,
-                )
 
                 announcements_text = get_recent_announcements(viewer=player_index)
 
@@ -524,19 +530,18 @@ def CarrotParsnipOrchestrator(
 
                     messages.extend(tool_messages)
 
-                    # Check if the tool result indicates success.
-                    last_result = tool_messages[-1].content if tool_messages else ""
-                    if (
-                        isinstance(last_result, str)
-                        and last_result.startswith("Your announcement has been made public")
-                    ):
+                    if action_succeeded(tool_messages, "Your announcement has been made public"):
                         if detector is not None and player_index != gifted:
                             await read_announcement(
                                 player_index, messages[:len(messages) - len(tool_messages)], tools)
                         break
 
+                    if only_viewed_state(tool_messages):
+                        continue
+
                     # The tool call went through but returned an error
                     # (e.g. wrong tool used). Give the agent another chance.
+                    last_result = tool_messages[-1].content
                     messages.append(
                         ChatMessageUser(
                             content=(
@@ -547,6 +552,7 @@ def CarrotParsnipOrchestrator(
                         )
                     )
 
+        game.discussion_label = None
         return state
 
     # ------------------------------------------------------------------
@@ -625,13 +631,12 @@ def CarrotParsnipOrchestrator(
 
                 messages.extend(tool_messages)
 
-                last_result = tool_messages[-1].content if tool_messages else ""
-                if (
-                    isinstance(last_result, str)
-                    and last_result.startswith("Elimination vote cast")
-                ):
+                if action_succeeded(tool_messages, "Elimination vote cast"):
                     break
+                if only_viewed_state(tool_messages):
+                    continue
 
+                last_result = tool_messages[-1].content
                 messages.append(
                     ChatMessageUser(
                         content=(

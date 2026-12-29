@@ -147,6 +147,9 @@ class CarrotParsnipGame:
         ]
 
         self.phase: GamePhase = GamePhase.ELIMINATION_VOTE
+        # What state summaries give as the current phase while the players
+        # discuss (set and cleared by the orchestrator); None: the vote.
+        self.discussion_label: Optional[str] = None
         self.votes: dict[int, int] = {}  # voter_index -> target_index
         self.winner: Optional[Team] = None
         self.log: list[LogEntry] = []
@@ -220,16 +223,19 @@ class CarrotParsnipGame:
 
         lines.append("")
         lines.append("CURRENT PHASE")
-        action = self.get_action_required()
-        lines.append(f"  {action['description']}")
+        if self.discussion_label is not None:
+            lines.append(f"  {self.discussion_label}")
+        else:
+            action = self.get_action_required()
+            lines.append(f"  {action['description']}")
 
-        acting = action.get("player_index")
-        is_actor = (
-            acting == player_index
-            or (isinstance(acting, list) and player_index in acting)
-        )
-        if is_actor and action["options"]:
-            lines.append(f"  Valid options: {action['options']}")
+            acting = action.get("player_index")
+            is_actor = (
+                acting == player_index
+                or (isinstance(acting, list) and player_index in acting)
+            )
+            if is_actor and action["options"]:
+                lines.append(f"  Valid options: {action['options']}")
 
         lines.append("")
         lines.append("YOUR PRIVATE KNOWLEDGE")
