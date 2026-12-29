@@ -151,13 +151,17 @@ def discussion_state_summary(game: CarrotParsnipGame, player_index: int, phase: 
     )
 
 
+ACTION_DONE = ("Your announcement has been made public", "Elimination vote cast")
+
+
 def action_result(tool_messages: list) -> Optional[str]:
-    """The result of the last tool call that acted (announced or voted), or
-    None if the player only looked at the game state. Looking is neither an
-    action nor a failure."""
+    """The result that decides the turn: the announcement or vote if one went
+    through, whatever else was called with it; otherwise the last failure.
+    None if the player only looked at the game state, which is neither."""
     results = [m.content for m in tool_messages
                if m.function != "ViewGameStateTool" or m.error is not None]
-    return results[-1] if results else None
+    done = [r for r in results if isinstance(r, str) and r.startswith(ACTION_DONE)]
+    return (done or results or [None])[-1]
 
 
 @tool

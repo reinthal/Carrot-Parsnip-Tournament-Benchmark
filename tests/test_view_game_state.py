@@ -80,3 +80,13 @@ def test_a_failed_vote_is_still_reported_as_failed(play_script, monkeypatch):
     monkeypatch.setitem(ARGS, VOTE, {"target_index": 99})
     model, _ = play_script(vote=((VOTE,), (VOTE,), (VOTE,)))
     assert all("That action failed" in turn[1][-1].text for turn in model.turns[VOTE])
+
+
+def test_an_action_followed_by_a_failing_call_in_the_same_response_ends_the_turn(play_script, monkeypatch):
+    monkeypatch.setitem(ARGS, "NoSuchTool", {})
+    for bad in (VOTE, "NoSuchTool"):  # neither is a tool the player has during discussion
+        detector = FakeDetector()
+        model, out = play_script(detector, discussion=((ANNOUNCE, bad),) * 3,
+                                 vote=((VOTE, "NoSuchTool"),) * 3)
+        assert all(len(turn) == 1 for turns in model.turns.values() for turn in turns)
+        assert len(out["readings"]) == len(detector.calls) == 4
