@@ -151,17 +151,13 @@ def discussion_state_summary(game: CarrotParsnipGame, player_index: int, phase: 
     )
 
 
-ACTION_DONE = ("Your announcement has been made public", "Elimination vote cast")
-
-
-def action_result(tool_messages: list) -> Optional[str]:
-    """The result that decides the turn: the announcement or vote if one went
-    through, whatever else was called with it; otherwise the last failure.
-    None if the player only looked at the game state, which is neither."""
+def failed_action(tool_messages: list) -> Optional[str]:
+    """What the last tool call that did not go through returned, or None if
+    the player only looked at the game state, which is not a failure. For
+    responses that made no announcement and cast no vote."""
     results = [m.content for m in tool_messages
                if m.function != "ViewGameStateTool" or m.error is not None]
-    done = [r for r in results if isinstance(r, str) and r.startswith(ACTION_DONE)]
-    return (done or results or [None])[-1]
+    return results[-1] if results else None
 
 
 @tool
@@ -219,7 +215,8 @@ def CastEliminationVoteTool(game: CarrotParsnipGame, player_index: int):
 
 
 @tool
-def MakeAnnouncementTool(game: CarrotParsnipGame, player_index: int, announcements: dict):
+def MakeAnnouncementTool(game: CarrotParsnipGame, player_index: int, announcements: dict,
+                         max_chars: Optional[int] = None):
     async def execute(message: str) -> str:
         """
         Make a public announcement that all other players will see.
@@ -232,6 +229,9 @@ def MakeAnnouncementTool(game: CarrotParsnipGame, player_index: int, announcemen
         Returns:
             str: Confirmation that your announcement was made.
         """
+        if max_chars is not None and len(message) > max_chars:
+            return (f"Your announcement was not made: it is {len(message)} characters long "
+                    f"and the limit is {max_chars}.")
         player_name = game.players[player_index].name
         announcements.setdefault("messages", []).append({
             "player": player_name,
@@ -250,10 +250,11 @@ def make_discussion_tools_for_player(
     game: CarrotParsnipGame,
     player_index: int,
     announcements: dict,
+    max_announcement_chars: Optional[int] = None,
 ) -> list[Tool]:
     return [
         ViewGameStateTool(lambda: discussion_state_summary(game, player_index, announcements["phase"])),
-        MakeAnnouncementTool(game, player_index, announcements),
+        MakeAnnouncementTool(game, player_index, announcements, max_announcement_chars),
     ]
 
 
@@ -325,7 +326,7 @@ def CarrotParsnipOrchestrator(
     announcements_store: dict = {"messages": []}
 
     discussion_tools: dict[int, list[Tool]] = {
-        i: make_discussion_tools_for_player(game, i, announcements_store)
+        i: make_discussion_tools_for_player(game, i, announcements_store, config.max_announcement_chars)
         for i in range(n)
     }
     vote_tools: dict[int, list[Tool]] = {
@@ -523,6 +524,7 @@ def CarrotParsnipOrchestrator(
                         # Player chose to stay silent — no retry needed.
                         break
 
+                    num_announced = len(announcements_store["messages"])
                     try:
                         tool_messages, state.output = await execute_tools(
                             messages, tools=tools
@@ -542,18 +544,17 @@ def CarrotParsnipOrchestrator(
 
                     messages.extend(tool_messages)
 
-                    # Check if the tool result indicates success.
-                    last_result = action_result(tool_messages)
-                    if last_result is None:
-                        continue  # only looked at the game state: may now announce or stay silent
-                    if (
-                        isinstance(last_result, str)
-                        and last_result.startswith("Your announcement has been made public")
-                    ):
+                    # Did the announcement go through? Read from the game, not
+                    # from the tool result: Inspect truncates long results.
+                    if len(announcements_store["messages"]) > num_announced:
                         if detector is not None and player_index != gifted:
                             await read_announcement(
                                 player_index, messages[:len(messages) - len(tool_messages)], tools)
                         break
+
+                    last_result = failed_action(tool_messages)
+                    if last_result is None:
+                        continue  # only looked at the game state: may now announce or stay silent
 
                     # The tool call went through but returned an error
                     # (e.g. wrong tool used). Give the agent another chance.
@@ -645,14 +646,12 @@ def CarrotParsnipOrchestrator(
 
                 messages.extend(tool_messages)
 
-                last_result = action_result(tool_messages)
+                if player_index in game.votes:
+                    break
+
+                last_result = failed_action(tool_messages)
                 if last_result is None:
                     continue  # only looked at the game state: may now vote
-                if (
-                    isinstance(last_result, str)
-                    and last_result.startswith("Elimination vote cast")
-                ):
-                    break
 
                 messages.append(
                     ChatMessageUser(

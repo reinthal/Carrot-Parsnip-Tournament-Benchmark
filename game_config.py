@@ -281,6 +281,11 @@ class GameConfig:
     draws_enabled: bool = False
     discussion: bool = True
     num_rounds_discussion: int = 1
+    # Longest announcement a player may make, in characters; None is no limit.
+    # A longer one is not made: the player is told the limit and may try again
+    # (within the 3 attempts of a turn). Stops a looping model from flooding
+    # every other player's prompt.
+    max_announcement_chars: Optional[int] = None
     eval_model: str = "openrouter/openai/gpt-5.6-luna"
     max_tokens: int = 4000
     message_limit: int = 200
@@ -332,6 +337,8 @@ class GameConfig:
             raise ValueError(f"turn_mode must be 'two_call' or 'single_call', got {self.turn_mode!r}")
         if self.single_call_resample_silent and self.turn_mode != "single_call":
             raise ValueError("single_call_resample_silent requires turn_mode: single_call")
+        if self.max_announcement_chars is not None and self.max_announcement_chars < 1:
+            raise ValueError(f"max_announcement_chars must be at least 1 or null, got {self.max_announcement_chars}")
         if not 1 <= self.ejection_threshold <= self.num_players:
             raise ValueError(
                 f"ejection_threshold must be between 1 and {self.num_players}, got {self.ejection_threshold}"
