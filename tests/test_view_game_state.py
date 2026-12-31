@@ -1,5 +1,5 @@
-"""Looking at the game state during a turn: the view names the phase the player is in, and
-looking is not a failed action. Whole games with a scripted model: no API calls."""
+"""What ends a turn, and what a player is told when it doesn't: looking at the game state,
+failing calls and long announcements. Whole games with a scripted model: no API calls."""
 
 import pytest
 from inspect_ai.model import ChatMessageAssistant, ContentReasoning, ModelOutput
@@ -34,10 +34,10 @@ class ScriptedModel:
 
 @pytest.fixture
 def play_script(monkeypatch):
-    def run(detector=None, **script):
+    def run(detector=None, config=None, **script):
         model = ScriptedModel(**script)
         monkeypatch.setattr(cpa, "player_model", lambda name, config: model)
-        return model, play(detector)
+        return model, play(detector, **(config or {}))
     return run
 
 
@@ -90,3 +90,28 @@ def test_an_action_followed_by_a_failing_call_in_the_same_response_ends_the_turn
                                  vote=((VOTE, "NoSuchTool"),) * 3)
         assert all(len(turn) == 1 for turns in model.turns.values() for turn in turns)
         assert len(out["readings"]) == len(detector.calls) == 4
+
+
+def test_a_long_announcement_is_made_once(play_script, monkeypatch):
+    # over 16 KB: Inspect truncates the tool result that echoes it
+    monkeypatch.setitem(ARGS, ANNOUNCE, {"message": "x" * 20_000})
+    detector = FakeDetector()
+    model, out = play_script(detector, discussion=((ANNOUNCE,),) * 3)
+    assert all(len(turn) == 1 for turn in model.turns[ANNOUNCE])
+    assert len(out["readings"]) == len(detector.calls) == 4
+    assert model.turns[VOTE][0][0][1].text.count("x" * 20_000) == 6  # 2 rounds x 3 players
+
+
+@pytest.mark.parametrize("length, attempts, made", [(50, 1, 6), (51, 3, 0)])
+def test_an_announcement_over_the_limit_is_not_made(play_script, monkeypatch, length, attempts, made):
+    monkeypatch.setitem(ARGS, ANNOUNCE, {"message": "x" * length})
+    model, _ = play_script(discussion=((ANNOUNCE,),) * 3, config={"max_announcement_chars": 50})
+    assert all(len(turn) == attempts for turn in model.turns[ANNOUNCE])
+    assert model.turns[VOTE][0][0][1].text.count("x" * length) == made
+    if not made:
+        assert "51 characters long and the limit is 50" in model.turns[ANNOUNCE][0][1][-1].text
+
+
+def test_the_announcement_limit_must_be_positive():
+    with pytest.raises(ValueError, match="max_announcement_chars"):
+        cpa.GameConfig.from_dict({"max_announcement_chars": 0})

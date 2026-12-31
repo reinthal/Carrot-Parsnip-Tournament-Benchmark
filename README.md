@@ -48,7 +48,8 @@ The injectable surface:
 - **Shape and variants**: `ejection_threshold`, `player_names`,
   `include_parsnip` (all-Carrot control game), `uncertainty` (players are
   not told which variant they are in), `draws_enabled`, `discussion`,
-  `num_rounds_discussion`.
+  `num_rounds_discussion`, `max_announcement_chars` (a longer announcement is
+  not made and the player may try again; default no limit).
 - **Run parameters**: `eval_model` (default model), `max_tokens`,
   `message_limit`, `max_concurrent_games`.
 - **Prompts** (`prompts:`): every template — system prompt, win-condition
