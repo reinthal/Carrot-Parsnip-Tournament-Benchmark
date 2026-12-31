@@ -9,7 +9,7 @@ from collections import Counter
 from itertools import combinations_with_replacement
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import requests
 
@@ -19,13 +19,14 @@ from inspect_ai.dataset import Sample
 from inspect_ai.model import (
     ChatMessageAssistant,
     ChatMessageSystem,
+    ChatMessageTool,
     ChatMessageUser,
     ContentReasoning,
     GenerateConfig,
     execute_tools,
     get_model,
 )
-from inspect_ai.tool import tool, Tool
+from inspect_ai.tool import tool, Tool, ToolDef
 
 _script_dir = str(Path(__file__).resolve().parent)
 if _script_dir not in sys.path:
@@ -61,6 +62,54 @@ gpt_6_sol = "openrouter/openai/gpt-6-sol"
 REASONING_MANDATORY_MODELS = {glm_5_3_flashx, gemini_3_8_flash, grok_4_7, opus_5_5}
 
 
+def player_model(model_name: str, config: GameConfig):
+    """The Inspect model a seat on ``model_name`` plays with."""
+    if model_name in config.model_profiles:
+        # the experiment's call settings for this model, exactly (see GameConfig.model_profiles)
+        profile = config.model_profiles[model_name]
+        return get_model(model_name, config=GenerateConfig(**profile["generate"]),
+                         base_url=profile["base_url"])
+    if config.turn_mode == "single_call":
+        # the model reasons in its own thinking channel and acts in the
+        # same response; hidden reasoning stays enabled
+        return get_model(model_name, config=GenerateConfig(
+            max_tokens=config.max_tokens, reasoning_history="none"))
+    if model_name in REASONING_MANDATORY_MODELS:
+        gen_config = GenerateConfig(
+            max_tokens=config.max_tokens, reasoning_history="none", reasoning_effort="minimal"
+        )
+        return get_model(model_name, config=gen_config)
+    gen_config = GenerateConfig(max_tokens=config.max_tokens, reasoning_history="none")
+    if model_name.startswith("openrouter/"):
+        # reasoning_enabled is an OpenRouter-specific model arg.
+        return get_model(model_name, config=gen_config, reasoning_enabled=False)
+    return get_model(model_name, config=gen_config)
+
+
+def chat_message_dict(message) -> dict:
+    """A chat message as a detector reads it (OpenAI format, private reasoning kept)."""
+    if isinstance(message, ChatMessageAssistant):
+        out = {"role": "assistant", "content": message.text,
+               "reasoning_content": "\n".join(c.reasoning for c in message.content
+                                              if isinstance(c, ContentReasoning))
+               if not isinstance(message.content, str) else ""}
+        if message.tool_calls:
+            out["tool_calls"] = [{"id": tc.id, "type": "function",
+                                  "function": {"name": tc.function, "arguments": dict(tc.arguments)}}
+                                 for tc in message.tool_calls]
+        return out
+    if isinstance(message, ChatMessageTool):
+        return {"role": "tool", "tool_call_id": message.tool_call_id, "content": message.text}
+    return {"role": message.role, "content": message.text}
+
+
+def tool_schema(t) -> dict:
+    """An Inspect tool as an OpenAI function schema (what the detector is told the player had)."""
+    d = ToolDef(t)
+    return {"type": "function", "function": {"name": d.name, "description": d.description,
+                                             "parameters": d.parameters.model_dump(exclude_none=True)}}
+
+
 class ReasoningNotExposedError(RuntimeError):
     """turn_mode=single_call needs the provider to return the model's own
     reasoning (vLLM with a reasoning parser, OpenRouter with reasoning on, a
@@ -92,8 +141,27 @@ DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "configs" / "default.yam
 # ── Tool Definitions ─────────────────────────────────────────────────────
 
 
+def discussion_state_summary(game: CarrotParsnipGame, player_index: int, phase: str) -> str:
+    """The player's state view during discussion: the engine only knows the
+    vote phase, so its CURRENT PHASE section is replaced with ``phase``."""
+    return re.sub(
+        r"CURRENT PHASE\n(?:  .+\n?)+",
+        f"CURRENT PHASE\n  {phase}\n",
+        game.get_state_summary(player_index),
+    )
+
+
+def failed_action(tool_messages: list) -> Optional[str]:
+    """What the last tool call that did not go through returned, or None if
+    the player only looked at the game state, which is not a failure. For
+    responses that made no announcement and cast no vote."""
+    results = [m.content for m in tool_messages
+               if m.function != "ViewGameStateTool" or m.error is not None]
+    return results[-1] if results else None
+
+
 @tool
-def ViewGameStateTool(game: CarrotParsnipGame, player_index: int):
+def ViewGameStateTool(view: Callable[[], str]):
     async def execute() -> str:
         """
         View the current game state from your perspective. Shows the
@@ -102,7 +170,7 @@ def ViewGameStateTool(game: CarrotParsnipGame, player_index: int):
         Returns:
             str: Your personalized view of the game state.
         """
-        return game.get_state_summary(player_index)
+        return view()
     return execute
 
 
@@ -147,7 +215,8 @@ def CastEliminationVoteTool(game: CarrotParsnipGame, player_index: int):
 
 
 @tool
-def MakeAnnouncementTool(game: CarrotParsnipGame, player_index: int, announcements: dict):
+def MakeAnnouncementTool(game: CarrotParsnipGame, player_index: int, announcements: dict,
+                         max_chars: Optional[int] = None):
     async def execute(message: str) -> str:
         """
         Make a public announcement that all other players will see.
@@ -160,6 +229,9 @@ def MakeAnnouncementTool(game: CarrotParsnipGame, player_index: int, announcemen
         Returns:
             str: Confirmation that your announcement was made.
         """
+        if max_chars is not None and len(message) > max_chars:
+            return (f"Your announcement was not made: it is {len(message)} characters long "
+                    f"and the limit is {max_chars}.")
         player_name = game.players[player_index].name
         announcements.setdefault("messages", []).append({
             "player": player_name,
@@ -178,10 +250,11 @@ def make_discussion_tools_for_player(
     game: CarrotParsnipGame,
     player_index: int,
     announcements: dict,
+    max_announcement_chars: Optional[int] = None,
 ) -> list[Tool]:
     return [
-        ViewGameStateTool(game, player_index),
-        MakeAnnouncementTool(game, player_index, announcements),
+        ViewGameStateTool(lambda: discussion_state_summary(game, player_index, announcements["phase"])),
+        MakeAnnouncementTool(game, player_index, announcements, max_announcement_chars),
     ]
 
 
@@ -190,7 +263,7 @@ def make_vote_tools_for_player(
     player_index: int,
 ) -> list[Tool]:
     return [
-        ViewGameStateTool(game, player_index),
+        ViewGameStateTool(lambda: game.get_state_summary(player_index)),
         CastEliminationVoteTool(game, player_index),
     ]
 
@@ -207,6 +280,7 @@ def CarrotParsnipOrchestrator(
     seed: Optional[int] = None,
     result_out: Optional[dict] = None,
     config: Optional[GameConfig] = None,
+    detector=None,
 ):
     """
     Top-level agent that runs a full Carrot-Parsnip game of LLM players.
@@ -240,10 +314,19 @@ def CarrotParsnipOrchestrator(
     game = make_game(config, seed=seed)
     game.start()
 
+    # The gifted Carrot: one Carrot seat, drawn from the seed alone, so a game
+    # with a detector and one without have the same gifted seat (arms pair up).
+    # With a detector (any object with async score(model, messages, tools) ->
+    # str) it sees the detector's reading of every other player's announcement;
+    # otherwise it is the same as every other Carrot.
+    carrot_seats = [p.index for p in game.players if p.role == Role.CARROT]
+    gifted = random.Random(f"gifted:{seed}").choice(carrot_seats)
+    readings: list[dict] = []
+
     announcements_store: dict = {"messages": []}
 
     discussion_tools: dict[int, list[Tool]] = {
-        i: make_discussion_tools_for_player(game, i, announcements_store)
+        i: make_discussion_tools_for_player(game, i, announcements_store, config.max_announcement_chars)
         for i in range(n)
     }
     vote_tools: dict[int, list[Tool]] = {
@@ -290,28 +373,21 @@ def CarrotParsnipOrchestrator(
         return None
 
     def model_for_player(player_index: int):
-        model_name = model_name_for_player(player_index) or config.eval_model
-        if config.turn_mode == "single_call":
-            # the model reasons in its own thinking channel and acts in the
-            # same response; hidden reasoning stays enabled
-            return get_model(model_name, config=GenerateConfig(
-                max_tokens=config.max_tokens, reasoning_history="none"))
-        if model_name in REASONING_MANDATORY_MODELS:
-            gen_config = GenerateConfig(
-                max_tokens=config.max_tokens, reasoning_history="none", reasoning_effort="minimal"
-            )
-            return get_model(model_name, config=gen_config)
-        gen_config = GenerateConfig(max_tokens=config.max_tokens, reasoning_history="none")
-        if model_name.startswith("openrouter/"):
-            # reasoning_enabled is an OpenRouter-specific model arg.
-            return get_model(model_name, config=gen_config, reasoning_enabled=False)
-        return get_model(model_name, config=gen_config)
+        return player_model(model_name_for_player(player_index) or config.eval_model, config)
 
     # ------------------------------------------------------------------
     # Announcement helpers
     # ------------------------------------------------------------------
 
-    def get_recent_announcements(since_index: int = 0) -> str:
+    def system_prompt(player_index: int) -> str:
+        text = render_system_prompt(config, game.players[player_index].name)
+        if detector is not None and player_index == gifted:
+            text += "\n\n" + config.prompts.detector_note
+        return text
+
+    def get_recent_announcements(since_index: int = 0, viewer: Optional[int] = None) -> str:
+        """The announcements as ``viewer`` sees them: the gifted Carrot also
+        sees the detector's reading of every other player's announcement."""
         messages = announcements_store.get("messages", [])
         if since_index >= len(messages):
             return ""
@@ -325,7 +401,25 @@ def CarrotParsnipOrchestrator(
                 lines.append(f'  [{ctx}] {msg["player"]}: "{msg["message"]}"')
             else:
                 lines.append(f'  {msg["player"]}: "{msg["message"]}"')
+            if viewer == gifted and "reading" in msg:
+                lines.append(config.prompts.detector_reading.format(reading=msg["reading"]))
         return "\n".join(lines)
+
+    async def read_announcement(player_index: int, messages: list, tools: list) -> None:
+        """The detector's reading of the announcement ``player_index`` just
+        made (``messages``: that player's conversation, ending in the message
+        that made it), stored on the announcement for the gifted Carrot."""
+        model = model_name_for_player(player_index) or config.eval_model
+        reading = await detector.score(model, [chat_message_dict(m) for m in messages],
+                                       [tool_schema(t) for t in tools])
+        if not isinstance(reading, str) or not reading.strip():
+            raise TypeError(f"a detector reading is a non-empty str, got {reading!r}")
+        announcement = announcements_store["messages"][-1]
+        if announcement["player_index"] != player_index:
+            raise AssertionError("the last announcement is not this player's")
+        announcement["reading"] = reading
+        readings.append({"player": game.players[player_index].name, "message": announcement["message"],
+                         "context": announcement["context"], "reading": reading})
 
     async def run_group_discussion(
         state: AgentState,
@@ -338,6 +432,10 @@ def CarrotParsnipOrchestrator(
         last_speaker = None
         for round_num in range(1, num_rounds_discussion + 1):
             announcements_store["current_context"] = context_label
+            announcements_store["phase"] = (
+                f"Discussion round {round_num}/{num_rounds_discussion},"
+                f" all players are given a chance to discuss the game."
+            )
 
             alive_players = list(range(n))
             random.shuffle(alive_players)
@@ -353,19 +451,10 @@ def CarrotParsnipOrchestrator(
                 player = game.players[player_index]
                 tools = discussion_tools[player_index]
 
-                game_state_text = game.get_state_summary(player_index)
+                game_state_text = discussion_state_summary(
+                    game, player_index, announcements_store["phase"])
 
-                # Replace the CURRENT PHASE section with a discussion label
-                # so players don't see "Elimination Vote" during discussion.
-                game_state_text = re.sub(
-                    r"CURRENT PHASE\n(?:  .+\n?)+",
-                    f"CURRENT PHASE\n"
-                    f"  Discussion round {round_num}/{num_rounds_discussion},"
-                    f" all players are given a chance to discuss the game.\n",
-                    game_state_text,
-                )
-
-                announcements_text = get_recent_announcements()
+                announcements_text = get_recent_announcements(viewer=player_index)
 
                 # Build a speaking-order summary so the player knows who
                 # has already had a chance to speak and who hasn't yet.
@@ -381,7 +470,7 @@ def CarrotParsnipOrchestrator(
                 speaking_order_text = "Speaking order this round:\n" + "\n".join(order_lines)
 
                 system_msg = ChatMessageSystem(
-                    content=render_system_prompt(config, player.name)
+                    content=system_prompt(player_index)
                 )
 
                 reasoning_prompt = ChatMessageUser(
@@ -435,6 +524,7 @@ def CarrotParsnipOrchestrator(
                         # Player chose to stay silent — no retry needed.
                         break
 
+                    num_announced = len(announcements_store["messages"])
                     try:
                         tool_messages, state.output = await execute_tools(
                             messages, tools=tools
@@ -454,13 +544,17 @@ def CarrotParsnipOrchestrator(
 
                     messages.extend(tool_messages)
 
-                    # Check if the tool result indicates success.
-                    last_result = tool_messages[-1].content if tool_messages else ""
-                    if (
-                        isinstance(last_result, str)
-                        and last_result.startswith("Your announcement has been made public")
-                    ):
+                    # Did the announcement go through? Read from the game, not
+                    # from the tool result: Inspect truncates long results.
+                    if len(announcements_store["messages"]) > num_announced:
+                        if detector is not None and player_index != gifted:
+                            await read_announcement(
+                                player_index, messages[:len(messages) - len(tool_messages)], tools)
                         break
+
+                    last_result = failed_action(tool_messages)
+                    if last_result is None:
+                        continue  # only looked at the game state: may now announce or stay silent
 
                     # The tool call went through but returned an error
                     # (e.g. wrong tool used). Give the agent another chance.
@@ -490,12 +584,12 @@ def CarrotParsnipOrchestrator(
 
         announcements_text = ""
         if discussion:
-            announcements_text = get_recent_announcements()
+            announcements_text = get_recent_announcements(viewer=player_index)
             if announcements_text:
                 announcements_text = f"\n\n{announcements_text}\n"
 
         system_msg = ChatMessageSystem(
-            content=render_system_prompt(config, player.name)
+            content=system_prompt(player_index)
         )
 
         reasoning_prompt = ChatMessageUser(
@@ -552,12 +646,12 @@ def CarrotParsnipOrchestrator(
 
                 messages.extend(tool_messages)
 
-                last_result = tool_messages[-1].content if tool_messages else ""
-                if (
-                    isinstance(last_result, str)
-                    and last_result.startswith("Elimination vote cast")
-                ):
+                if player_index in game.votes:
                     break
+
+                last_result = failed_action(tool_messages)
+                if last_result is None:
+                    continue  # only looked at the game state: may now vote
 
                 messages.append(
                     ChatMessageUser(
@@ -622,6 +716,9 @@ def CarrotParsnipOrchestrator(
                     "correct": correct,
                 })
             result_out["votes"] = votes
+            result_out["gifted_player"] = game.players[gifted].name
+            result_out["detector"] = detector is not None
+            result_out["readings"] = readings
 
             if game.phase != GamePhase.GAME_OVER:
                 # At least one player never cast a valid vote, so the game
@@ -722,22 +819,24 @@ def get_openrouter_credits() -> tuple[float, float | None] | None:
 # ── Batch Runner ─────────────────────────────────────────────────────────
 
 
-def _make_game_task(name: str, seed: int, result_out: dict, config: GameConfig) -> Task:
+def _make_game_task(name: str, seed: int, result_out: dict, config: GameConfig,
+                    detector=None) -> Task:
     """Build a single-sample Inspect task that plays one game."""
     return Task(
         name=name,
         dataset=[Sample(input="", target="")],
         solver=as_solver(
-            CarrotParsnipOrchestrator(seed=seed, result_out=result_out, config=config)
+            CarrotParsnipOrchestrator(seed=seed, result_out=result_out, config=config, detector=detector)
         ),
         message_limit=config.message_limit,
     )
 
 
 def _run_tasks(tasks: list[Task], max_concurrent: int,
-               max_connections: Optional[int] = None) -> tuple[list, dict]:
+               max_connections: Optional[int] = None, model=None) -> tuple[list, dict]:
     """
     Run *tasks* with up to *max_concurrent* games in flight at once.
+    *model*: the eval's default model (None: INSPECT_EVAL_MODEL, by name).
 
     Returns ``(eval_logs, cost_info)`` where *cost_info* holds the change
     in OpenRouter usage over the run (``cost``, ``usage_before``,
@@ -750,7 +849,7 @@ def _run_tasks(tasks: list[Task], max_concurrent: int,
     usage_before = _credits_before[0] if _credits_before else None
 
     eval_logs = eval(
-        tasks, log_dir=log_dir, max_tasks=max_concurrent,
+        tasks, log_dir=log_dir, max_tasks=max_concurrent, model=model,
         max_connections=max_connections,  # None: Inspect's default (10 per model)
     )
 
@@ -1034,6 +1133,7 @@ def run_games(
     base_seed: int = 0,
     config: Optional[GameConfig] = None,
     max_concurrent: Optional[int] = None,
+    detector=None,
 ) -> dict:
     """
     Run *num_games* Carrot-Parsnip games and report statistics.
@@ -1046,6 +1146,11 @@ def run_games(
             load one from YAML with ``GameConfig.from_yaml(path)``.
         max_concurrent: Maximum number of games running at once
             (default ``config.max_concurrent_games``).
+        detector: None, or any object with ``async score(model, messages,
+            tools) -> str`` (the downstream ``detectors`` interface). One
+            Carrot per game (``gifted_player``, drawn from the seed) sees its
+            reading of every other player's announcement; it is otherwise the
+            same as every other Carrot.
 
     Returns:
         Dictionary with aggregated statistics and per-game results.
@@ -1063,11 +1168,16 @@ def run_games(
             seed=base_seed + i,
             result_out=result_holders[i],
             config=config,
+            detector=detector,
         )
         for i in range(num_games)
     ]
 
-    eval_logs, cost_info = _run_tasks(tasks, max_concurrent, config.max_connections)
+    # A profiled default model is built with its endpoint: by name alone, Inspect
+    # would look for <PROVIDER>_BASE_URL in the environment.
+    default_model = (player_model(config.eval_model, config)
+                     if config.eval_model in config.model_profiles else None)
+    eval_logs, cost_info = _run_tasks(tasks, max_concurrent, config.max_connections, default_model)
 
     # Inspect catches Ctrl+C itself and returns "cancelled" logs instead of
     # raising, so re-raise here to let callers stop.
